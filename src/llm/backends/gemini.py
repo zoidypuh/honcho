@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar, cast
 
-from pydantic import BaseModel
+from google.genai import types as genai_types
+from pydantic import BaseModel, ValidationError
 
 from src.exceptions import LLMError, ValidationException
 from src.llm.backend import CompletionResult, StreamChunk, ToolCallResult
@@ -14,7 +16,16 @@ from src.llm.caching import (
     build_cache_key,
     gemini_cache_store,
 )
-from src.llm.structured_output import repair_response_model_json
+from src.llm.request_builder import (
+    coerce_passthrough_mapping,
+    request_timeout_from_extra_params,
+)
+from src.llm.structured_output import (
+    StructuredOutputError,
+    repair_response_model_json,
+    schema_instruction,
+    validate_structured_output,
+)
 
 GEMINI_BLOCKED_FINISH_REASONS = {
     "SAFETY",
@@ -29,6 +40,29 @@ class GeminiBackend:
 
     def __init__(self, client: Any) -> None:
         self._client: Any = client
+
+    @staticmethod
+    def _append_schema_instruction(
+        contents: list[dict[str, Any]] | str,
+        response_format: type[BaseModel],
+    ) -> list[dict[str, Any]] | str:
+        """Append the schema instruction to the final turn.
+
+        Used when tools accompany a response_format: native response_schema +
+        function calling is a Gemini 3 preview feature and earlier models
+        reject the pairing, so instruct the model and rely on parse + repair.
+        Returns a new list — _convert_messages shallow-copies parts-style
+        messages, so in-place appends would leak into the caller's history
+        and accumulate across tool-loop iterations.
+        """
+        instruction = schema_instruction(response_format, tools_present=True)
+        if isinstance(contents, str):
+            return contents + instruction
+        if not contents:
+            return contents
+        last = contents[-1]
+        parts: list[Any] = [*(last.get("parts") or []), {"text": instruction}]
+        return [*contents[:-1], {**last, "parts": parts}]
 
     async def complete(
         self,
@@ -60,6 +94,10 @@ class GeminiBackend:
         )
         if system_instruction:
             config["system_instruction"] = system_instruction
+        if tools and isinstance(response_format, type):
+            # The final turn is never part of the cached prefix, so this is
+            # safe to do before cache attachment.
+            contents = self._append_schema_instruction(contents, response_format)
 
         cache_policy = (
             extra_params.get("cache_policy")
@@ -129,6 +167,10 @@ class GeminiBackend:
         )
         if system_instruction:
             config["system_instruction"] = system_instruction
+        if tools and isinstance(response_format, type):
+            # The final turn is never part of the cached prefix, so this is
+            # safe to do before cache attachment.
+            contents = self._append_schema_instruction(contents, response_format)
 
         cache_policy = (
             extra_params.get("cache_policy")
@@ -227,7 +269,11 @@ class GeminiBackend:
             config["tools"] = self._convert_tools(tools)
         if tool_choice:
             config["tool_config"] = self._convert_tool_choice(tool_choice)
-        if response_format is not None:
+        # Native structured output combined with function calling is a
+        # Gemini 3 preview feature; earlier models reject the pairing. With
+        # tools present, callers inject a schema instruction instead (see
+        # _append_schema_instruction) and rely on parse + repair downstream.
+        if response_format is not None and not tools:
             config["response_mime_type"] = "application/json"
             config["response_schema"] = response_format
         elif extra_params and extra_params.get("json_mode") and not tools:
@@ -246,6 +292,45 @@ class GeminiBackend:
         for key in ("top_p", "top_k", "frequency_penalty", "presence_penalty", "seed"):
             if extra_params and key in extra_params:
                 config[key] = extra_params[key]
+        # Operator escape hatch: forward provider_params into the google-genai
+        # config dict. The Gemini SDK doesn't expose extra_body/extra_headers
+        # as kwargs (unlike OpenAI/Anthropic) — body-shaped fields live on
+        # GenerateContentConfig and headers live under config.http_options.
+        # extra_query has no SDK-level equivalent and is ignored. Shallow
+        # merge with operator-wins. Operators are responsible for not setting
+        # unknown fields that google-genai's validation will reject.
+        http_options: genai_types.HttpOptions | None = None
+        if extra_params:
+            operator_extra_body = extra_params.get("extra_body")
+            if operator_extra_body:
+                config.update(
+                    coerce_passthrough_mapping("extra_body", operator_extra_body)
+                )
+                raw_http_options = config.get("http_options")
+                if isinstance(raw_http_options, genai_types.HttpOptions):
+                    http_options = raw_http_options
+                elif isinstance(raw_http_options, dict):
+                    http_options = genai_types.HttpOptions.model_validate(
+                        raw_http_options
+                    )
+            operator_extra_headers = extra_params.get("extra_headers")
+            if operator_extra_headers:
+                if http_options is None:
+                    http_options = genai_types.HttpOptions()
+                existing_headers = dict(http_options.headers or {})
+                existing_headers.update(
+                    coerce_passthrough_mapping("extra_headers", operator_extra_headers)
+                )
+                http_options.headers = existing_headers
+
+        timeout = request_timeout_from_extra_params(extra_params)
+        if timeout is not None:
+            if http_options is None:
+                http_options = genai_types.HttpOptions()
+            # Gemini has no native timeout kwarg; set the httpx-level value in ms.
+            http_options.timeout = int(timeout * 1000)
+        if http_options is not None:
+            config["http_options"] = http_options
         return config
 
     def _normalize_response(
@@ -314,14 +399,38 @@ class GeminiBackend:
                 )
 
         content: Any = "\n".join(text_parts) if text_parts else ""
-        if response_format is not None:
+        # Tool-call turns carry no consumable content — the tool loop ignores
+        # it — and parsing their (empty) text would raise through the repair
+        # fallback, failing the iteration.
+        if response_format is not None and not tool_calls:
             parsed_response = getattr(response, "parsed", None)
-            if isinstance(parsed_response, response_format):
-                content = parsed_response
-            elif isinstance(parsed_response, dict):
-                content = response_format.model_validate(parsed_response)
-            elif isinstance(parsed_response, str):
-                content = response_format.model_validate_json(parsed_response)
+            if isinstance(parsed_response, response_format | dict | str):
+                try:
+                    raw_text = "".join(text_parts)
+                    validation_content = (
+                        raw_text
+                        if isinstance(parsed_response, response_format) and raw_text
+                        else cast(object, parsed_response)
+                    )
+                    content = validate_structured_output(
+                        validation_content, response_format
+                    )
+                except (json.JSONDecodeError, StructuredOutputError, ValidationError):
+                    raw_content = (
+                        parsed_response
+                        if isinstance(parsed_response, str)
+                        else "".join(text_parts)
+                        or json.dumps(
+                            parsed_response.model_dump(mode="json", exclude_unset=True)
+                            if isinstance(parsed_response, BaseModel)
+                            else parsed_response
+                        )
+                    )
+                    content = repair_response_model_json(
+                        raw_content,
+                        response_format,
+                        model_name,
+                    )
             else:
                 if finish_reason in GEMINI_BLOCKED_FINISH_REASONS:
                     raise LLMError(
@@ -407,7 +516,7 @@ class GeminiBackend:
             )
             expires_at = getattr(cached_content, "expire_time", None)
             if expires_at is None:
-                expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
+                expires_at = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
             cached_handle = gemini_cache_store.set(
                 GeminiCacheHandle(
                     key=cache_key,
@@ -464,14 +573,14 @@ class GeminiBackend:
                     else:
                         # Silently dropping non-"text" blocks would mask real
                         # input-shape bugs — e.g., an Anthropic-shaped
-                        # tool_use/tool_result payload accidentally routed to
-                        # the Gemini backend without going through the
-                        # history adapter. Fail fast so the caller knows.
+                        # tool_use/tool_result payload sent to the Gemini
+                        # backend without being rendered by its codec. Fail
+                        # fast so the caller knows.
                         raise ValidationException(
                             "Gemini backend cannot translate content block "
-                            + f"of type {block_type!r}; translate to "
-                            + "Gemini-native 'parts' via the history adapter "
-                            + "before passing to the backend"
+                            + f"of type {block_type!r}; render the history "
+                            + "with the Gemini codec (src/llm/codecs) before "
+                            + "passing it to the backend"
                         )
                 if parts:
                     contents.append({"role": role, "parts": parts})

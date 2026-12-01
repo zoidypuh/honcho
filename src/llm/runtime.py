@@ -7,25 +7,31 @@ Owns:
 - Per-call effective config construction (applying caller kwarg overrides onto
   the selected ModelConfig).
 - Retry attempt tracking via a ContextVar, plus the temperature-bump heuristic.
+- Run/step lifecycle reporting to span-tree exporters (CapturedAgentSpan).
 """
 
 from __future__ import annotations
 
 import logging
+import time
 from contextvars import ContextVar
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 from src.config import (
     ConfiguredModelSettings,
     ModelConfig,
     ModelTransport,
     resolve_model_config,
-    settings,
 )
 
+from .capture import (
+    build_captured_span,
+    dispatch_captured_span,
+    has_span_tree_exporters,
+)
 from .registry import backend_for_provider, client_for_model_config
-from .types import ProviderClient, ReasoningEffortType
+from .types import LLMTelemetryContext, ProviderClient, ReasoningEffortType
 
 logger = logging.getLogger(__name__)
 
@@ -33,31 +39,48 @@ logger = logging.getLogger(__name__)
 current_attempt: ContextVar[int] = ContextVar("current_attempt", default=0)
 
 
-def update_current_langfuse_observation(
-    provider: ModelTransport,
-    model: str,
+@dataclass
+class CapturedAgentSpan:
+    """Reports a trace root, run, or step's start and end to span-tree exporters."""
+
+    telemetry: LLMTelemetryContext
+    kind: Literal["trace", "run", "step"]
+    _ended: bool = field(default=False)
+
+    def end(self, *, output: Any = None, is_error: bool = False) -> None:
+        """Report the end (with optional output). Idempotent."""
+        if self._ended:
+            return
+        self._ended = True
+        dispatch_captured_span(
+            build_captured_span(
+                self.telemetry,
+                kind=self.kind,
+                phase="end",
+                time_ns=time.time_ns(),
+                output=output,
+                is_error=is_error,
+            )
+        )
+
+
+def start_captured_span(
+    kind: Literal["trace", "run", "step"],
+    telemetry: LLMTelemetryContext | None,
     *,
-    name: str | None = None,
-) -> None:
-    """Best-effort annotation of the current Langfuse span with LLM routing."""
-    if not settings.LANGFUSE_PUBLIC_KEY:
-        return
-
-    try:
-        from langfuse import get_client
-
-        update_kwargs: dict[str, Any] = {
-            "metadata": {
-                "namespace": settings.NAMESPACE,
-                "provider": provider,
-                "model": model,
-            }
-        }
-        if name is not None:
-            update_kwargs["name"] = name
-        get_client().update_current_span(**update_kwargs)
-    except Exception as exc:  # pragma: no cover - best-effort telemetry
-        logger.debug("Failed to update Langfuse span metadata: %s", exc)
+    input: Any = None,  # noqa: A002 - mirrors the observation field name
+) -> CapturedAgentSpan | None:
+    """Report a start to span-tree exporters. ``None`` when none are registered."""
+    if telemetry is None or not telemetry.span_identity():
+        return None
+    if not has_span_tree_exporters():
+        return None
+    dispatch_captured_span(
+        build_captured_span(
+            telemetry, kind=kind, phase="start", time_ns=time.time_ns(), input=input
+        )
+    )
+    return CapturedAgentSpan(telemetry=telemetry, kind=kind)
 
 
 @dataclass(frozen=True)
@@ -75,6 +98,9 @@ class AttemptPlan:
     thinking_budget_tokens: int | None
     reasoning_effort: ReasoningEffortType
     selected_config: ModelConfig
+    attempt: int
+    retry_attempts: int
+    is_fallback: bool
 
 
 def resolve_runtime_model_config(
@@ -115,6 +141,7 @@ def select_model_config_for_attempt(
         seed=fb.seed,
         thinking_effort=fb.thinking_effort,
         thinking_budget_tokens=fb.thinking_budget_tokens,
+        structured_output_mode=fb.structured_output_mode,
         provider_params=fb.provider_params,
         max_output_tokens=fb.max_output_tokens,
         stop_sequences=fb.stop_sequences,
@@ -166,6 +193,9 @@ def plan_attempt(
         thinking_budget_tokens=attempt_thinking_budget,
         reasoning_effort=attempt_reasoning_effort,
         selected_config=selected,
+        attempt=attempt,
+        retry_attempts=retry_attempts,
+        is_fallback=not is_primary,
     )
 
 
@@ -225,6 +255,7 @@ def resolve_backend_for_plan(plan: AttemptPlan) -> Any:
 
 __all__ = [
     "AttemptPlan",
+    "CapturedAgentSpan",
     "current_attempt",
     "effective_config_for_call",
     "effective_temperature",
@@ -232,5 +263,5 @@ __all__ = [
     "resolve_backend_for_plan",
     "resolve_runtime_model_config",
     "select_model_config_for_attempt",
-    "update_current_langfuse_observation",
+    "start_captured_span",
 ]

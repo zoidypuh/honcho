@@ -51,6 +51,18 @@ MODEL_FAMILIES: tuple[LiveModelFamily, ...] = (
         supports_tool_replay=True,
         docs_url="https://docs.anthropic.com/en/docs/about-claude/models/all-models",
     ),
+    # Adaptive-only thinking, preserved thinking, and (Sonnet/Opus) forced
+    # tool_choice rejected: the request shapes src/llm/capabilities.py routes.
+    LiveModelFamily(
+        provider="anthropic",
+        family="claude_5_5",
+        env_var="LIVE_LLM_ANTHROPIC_55_MODELS",
+        supports_thinking=True,
+        supports_structured_output=True,
+        supports_caching=True,
+        supports_tool_replay=True,
+        docs_url="https://docs.anthropic.com/en/docs/about-claude/models/all-models",
+    ),
     LiveModelFamily(
         provider="openai",
         family="gpt_4_class",
@@ -58,6 +70,7 @@ MODEL_FAMILIES: tuple[LiveModelFamily, ...] = (
         default_models=("gpt-4.1",),
         supports_structured_output=True,
         supports_caching=True,
+        supports_tool_replay=True,
         docs_url="https://platform.openai.com/docs/models/gpt-4.1",
     ),
     LiveModelFamily(
@@ -68,6 +81,7 @@ MODEL_FAMILIES: tuple[LiveModelFamily, ...] = (
         supports_structured_output=True,
         supports_caching=True,
         supports_reasoning=True,
+        supports_tool_replay=True,
         docs_url="https://platform.openai.com/docs/models/gpt-5",
     ),
     # OpenAI-compatible transport → OpenRouter-served non-reasoning models.
@@ -83,6 +97,18 @@ MODEL_FAMILIES: tuple[LiveModelFamily, ...] = (
         supports_structured_output=False,
         supports_caching=False,
         docs_url="https://openrouter.ai/models",
+    ),
+    # OpenAI-compatible providers that don't support OpenAI Structured Outputs
+    # (json_schema) and need structured_output_mode="json_object" on the
+    # ModelConfig. Point LLM_OPENAI_BASE_URL/API_KEY at the target (Z.AI GLM is
+    # the canonical #797 repro; vLLM/Ollama are self-hostable equivalents) and
+    # set the model via this env var. Empty default_models → skipped unless set.
+    LiveModelFamily(
+        provider="openai",
+        family="openai_json_object",
+        env_var="LIVE_LLM_OPENAI_JSON_OBJECT_MODELS",
+        supports_structured_output=True,
+        docs_url="https://docs.z.ai/guides/llm/glm-4.6",
     ),
     LiveModelFamily(
         provider="gemini",

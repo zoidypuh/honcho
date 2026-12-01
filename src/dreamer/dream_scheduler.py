@@ -1,14 +1,15 @@
 import asyncio
 import contextlib
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from logging import getLogger
 
 import sentry_sdk
-from sqlalchemy import exists, func, select
+from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import models
 from src.config import settings
+from src.db import tenant_context
 from src.dependencies import tracked_db
 from src.schemas import DreamType
 from src.utils.work_unit import construct_work_unit_key, parse_work_unit_key
@@ -60,14 +61,28 @@ class DreamScheduler:
         *,
         observer: str,
         observed: str,
+        trigger_reason: str | None = None,
+        delay_reason: str | None = None,
+        documents_since_last_dream_at_schedule: int | None = None,
+        document_threshold: int | None = None,
     ) -> None:
-        """Schedule a dream for a collection after a delay."""
+        """Schedule a dream for a collection after a delay.
+
+        telemetry kwargs are captured at schedule time and threaded
+        through the queue payload so DreamRunEvent can attribute the dream
+        back to its scheduling context.
+        """
         if not settings.DREAM.ENABLED:
             return
 
         # Cancel any existing dream for this collection
         await self.cancel_dream(work_unit_key)
 
+        # region ai
+        # create_task snapshots the current context (contextvars), so the ambient
+        # tenant set by process_work_unit rides into the detached timer and is still
+        # present in execute_dream after the delay — no need to thread tenant_id.
+        # endregion
         task = asyncio.create_task(
             self._delayed_dream(
                 work_unit_key,
@@ -76,6 +91,10 @@ class DreamScheduler:
                 dream_type,
                 observer=observer,
                 observed=observed,
+                trigger_reason=trigger_reason,
+                delay_reason=delay_reason,
+                documents_since_last_dream_at_schedule=documents_since_last_dream_at_schedule,
+                document_threshold=document_threshold,
             )
         )
         self.pending_dreams[work_unit_key] = task
@@ -93,7 +112,7 @@ class DreamScheduler:
         return False
 
     async def cancel_dreams_for_observed(
-        self, workspace_name: str, observed: str
+        self, workspace_name: str, observed: str, *, tenant_id: str | None = None
     ) -> set[str]:
         """
         Cancel all pending dreams where the observed peer matches.
@@ -104,17 +123,42 @@ class DreamScheduler:
         Args:
             workspace_name: The workspace to match
             observed: The observed peer name to match
+            tenant_id: Tenant to match under MULTI_TENANT; defaults to the
+                ambient tenant_context (callers on a request/work-unit path
+                are already tenant-bound)
 
         Returns:
             Set of work_unit_keys that were cancelled
         """
         cancelled: set[str] = set()
 
+        # region ai
+        # The tenant is part of the match, mirroring construct_work_unit_key:
+        # (workspace, observed) names recur across tenants, so a tenant-blind
+        # match lets one tenant's message activity cancel another tenant's
+        # pending dream. Fail closed like construct_work_unit_key — silently
+        # matching nothing would just leak un-cancelled dreams instead.
+        # endregion
+        if settings.MULTI_TENANT:
+            tenant = tenant_id or tenant_context.get()
+            if not tenant:
+                raise ValueError(
+                    "cancel_dreams_for_observed requires a tenant when "
+                    + "MULTI_TENANT is on, but none is in scope — pass tenant_id "
+                    + "or set tenant_context"
+                )
+        else:
+            tenant = None
+
         # Collect keys to cancel (can't modify dict while iterating)
         keys_to_cancel: list[str] = []
         for work_unit_key in self.pending_dreams:
             parsed = parse_work_unit_key(work_unit_key)
-            if parsed.workspace_name == workspace_name and parsed.observed == observed:
+            if (
+                parsed.workspace_name == workspace_name
+                and parsed.observed == observed
+                and parsed.tenant_id == tenant
+            ):
                 keys_to_cancel.append(work_unit_key)
 
         # Cancel each matching dream
@@ -133,6 +177,10 @@ class DreamScheduler:
         *,
         observer: str,
         observed: str,
+        trigger_reason: str | None = None,
+        delay_reason: str | None = None,
+        documents_since_last_dream_at_schedule: int | None = None,
+        document_threshold: int | None = None,
     ) -> None:
         try:
             await asyncio.sleep(delay_minutes * 60)
@@ -142,6 +190,10 @@ class DreamScheduler:
                 dream_type,
                 observer=observer,
                 observed=observed,
+                trigger_reason=trigger_reason,
+                delay_reason=delay_reason,
+                documents_since_last_dream_at_schedule=documents_since_last_dream_at_schedule,
+                document_threshold=document_threshold,
             )
             logger.info("Executed dream for %s", work_unit_key)
 
@@ -159,16 +211,29 @@ class DreamScheduler:
         *,
         observer: str,
         observed: str,
+        trigger_reason: str | None = None,
+        delay_reason: str | None = None,
+        documents_since_last_dream_at_schedule: int | None = None,
+        document_threshold: int | None = None,
     ) -> None:
         """Execute the dream by enqueueing it."""
         from src import crud
         from src.deriver.enqueue import enqueue_dream
         from src.utils.config_helpers import get_configuration
 
+        # region ai
+        # Go through tracked_db (RLS-scoped), not service_db: the reads below match
+        # Document/session/workspace by name only, and those names are not unique
+        # across tenants — a bypass session would read another tenant's rows. The
+        # tenant is the ambient one carried in from the scheduling context via the
+        # create_task snapshot (see schedule_dream); tracked_db inherits it, and
+        # fails closed if it is somehow absent under MULTI_TENANT.
+        # endregion
         async with tracked_db("dream_session_lookup") as db:
             stmt = (
                 select(models.Document.session_name)
                 .where(
+                    models.Document.tenant_id == models.scoped_tenant_id(),
                     models.Document.workspace_name == workspace_name,
                     models.Document.observer == observer,
                     models.Document.observed == observed,
@@ -193,7 +258,7 @@ class DreamScheduler:
             configuration = get_configuration(None, session, workspace)
 
             if not configuration.dream.enabled:
-                logger.info(
+                logger.debug(
                     f"Dreams disabled for {workspace_name}/{session_name}, skipping dream"
                 )
                 return
@@ -204,6 +269,10 @@ class DreamScheduler:
             observed=observed,
             dream_type=dream_type,
             session_name=session_name,
+            trigger_reason=trigger_reason,
+            delay_reason=delay_reason,
+            documents_since_last_dream_at_schedule=documents_since_last_dream_at_schedule,
+            document_threshold=document_threshold,
         )
 
     async def shutdown(self) -> None:
@@ -214,6 +283,53 @@ class DreamScheduler:
                 task.cancel()
             await asyncio.gather(*self.pending_dreams.values(), return_exceptions=True)
             self.pending_dreams.clear()
+
+
+# Recorded in the scheduler's `dream` metadata: work-list conclusions the last
+# dream left for the next one. The API scheduler treats a pair with a backlog as
+# due even when no new conclusions have arrived since.
+WORK_LIST_BACKLOG_KEY = "work_list_backlog"
+
+
+async def schedule_backlog_dream(
+    workspace_name: str, *, observer: str, observed: str
+) -> None:
+    """Schedule the next dream for a pair whose work list is still behind.
+
+    The timer scheduler only checks a pair when new conclusions are saved, so a
+    backlog left after ingestion stops would wait for the next message. The
+    timer waits out `MIN_HOURS_BETWEEN_DREAMS`, the same gate a threshold dream
+    passes. The API scheduler needs no timer: it reads the recorded backlog.
+
+    Like a threshold dream, the follow-up needs a session to resolve the dream
+    configuration from: when the pair's newest explicit conclusion has none
+    (created through the API without a session), both schedulers skip it, and
+    the backlog waits for a manually scheduled dream.
+    """
+    if settings.DERIVER.SCHEDULER == "api":
+        return
+    dream_scheduler = get_dream_scheduler()
+    if dream_scheduler is None:
+        return
+    work_unit_key = construct_work_unit_key(
+        workspace_name,
+        {
+            "task_type": "dream",
+            "observer": observer,
+            "observed": observed,
+            "dream_type": DreamType.OMNI.value,
+        },
+    )
+    await dream_scheduler.schedule_dream(
+        work_unit_key,
+        workspace_name,
+        settings.DREAM.MIN_HOURS_BETWEEN_DREAMS * 60,
+        DreamType.OMNI,
+        observer=observer,
+        observed=observed,
+        trigger_reason="work_list_backlog",
+        delay_reason="min_hours_gate",
+    )
 
 
 async def check_and_schedule_dream(
@@ -241,7 +357,7 @@ async def check_and_schedule_dream(
     Returns:
         True if a dream timer was scheduled, False otherwise
     """
-    if not settings.DREAM.ENABLED:
+    if not settings.DREAM.ENABLED or settings.DERIVER.SCHEDULER == "api":
         return False
 
     dream_metadata = collection.internal_metadata.get("dream", {})
@@ -250,11 +366,11 @@ async def check_and_schedule_dream(
 
     # Count explicit-level docs only: dreamer output (deductive/inductive/
     # contradiction) would inflate the threshold and create a feedback loop.
-    count_stmt = select(func.count(models.Document.id)).where(
-        models.Document.workspace_name == collection.workspace_name,
-        models.Document.observer == collection.observer,
-        models.Document.observed == collection.observed,
-        models.Document.level == "explicit",
+    count_stmt = select(models.Collection.explicit_count).where(
+        models.Collection.tenant_id == collection.tenant_id,
+        models.Collection.workspace_name == collection.workspace_name,
+        models.Collection.observer == collection.observer,
+        models.Collection.observed == collection.observed,
     )
     current_explicit_count = int(await db.scalar(count_stmt) or 0)
 
@@ -274,18 +390,29 @@ async def check_and_schedule_dream(
     )
 
     if documents_since_last_dream >= settings.DREAM.DOCUMENT_THRESHOLD:
+        # capture *why* this schedule fired (threshold) and
+        # *how* it will fire (idle vs immediate). The two gates were
+        # intentionally split — collapsing them into a single trigger_reason
+        # would lose the scheduling semantics.
+        trigger_reason = "document_threshold"
+        delay_reason = (
+            "idle_timeout" if settings.DREAM.IDLE_TIMEOUT_MINUTES > 0 else "immediate"
+        )
         if last_dream_at:
             try:
                 last_dream_time = datetime.fromisoformat(last_dream_at)
                 hours_since_last_dream = (
-                    datetime.now(timezone.utc) - last_dream_time
+                    datetime.now(UTC) - last_dream_time
                 ).total_seconds() / 3600
 
                 if hours_since_last_dream < settings.DREAM.MIN_HOURS_BETWEEN_DREAMS:
-                    logger.info(
+                    logger.debug(
                         f"Skipping dream for {collection.observer}/{collection.observed}: only {hours_since_last_dream:.1f} hours "
                         + f"since last dream (minimum: {settings.DREAM.MIN_HOURS_BETWEEN_DREAMS})"
                     )
+                    # delay_reason = "min_hours_gate" if we DID schedule, but
+                    # we don't — return early. Telemetry only records dreams
+                    # that actually fire.
                     return False
             except (ValueError, TypeError) as e:
                 logger.warning(
@@ -295,6 +422,11 @@ async def check_and_schedule_dream(
         # Queue is source of truth for in-flight dreams; mirrors
         # uq_queue_dream_pending_work_unit_key.
         enabled_dream_types = settings.DREAM.ENABLED_TYPES
+        # region ai
+        # Runs inside the deriver's representation processing, so the collection's
+        # tenant is the ambient tenant_context set by process_work_unit; the dedup
+        # keys (and the scheduled key below) pick it up so they are tenant-scoped.
+        # endregion
         pending_keys = [
             construct_work_unit_key(
                 collection.workspace_name,
@@ -319,7 +451,7 @@ async def check_and_schedule_dream(
             )
         )
         if pending_exists:
-            logger.info(
+            logger.debug(
                 "Skipping dream schedule for %s/%s: pending dream already in queue",
                 collection.observer,
                 collection.observed,
@@ -345,6 +477,10 @@ async def check_and_schedule_dream(
                     dream_type=DreamType(dream_type),
                     observer=collection.observer,
                     observed=collection.observed,
+                    trigger_reason=trigger_reason,
+                    delay_reason=delay_reason,
+                    documents_since_last_dream_at_schedule=documents_since_last_dream,
+                    document_threshold=settings.DREAM.DOCUMENT_THRESHOLD,
                 )
                 logger.debug(
                     "Scheduled dream",

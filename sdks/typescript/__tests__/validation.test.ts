@@ -5,12 +5,13 @@
  */
 
 import { describe, test, expect } from 'bun:test'
-import { ZodError } from 'zod'
+import { z, ZodError } from 'zod'
 import {
   ChatQuerySchema,
   ContextParamsSchema,
   HonchoConfigSchema,
   MessageInputSchema,
+  PeerAdditionToApiSchema,
   FileUploadSchema,
   RepresentationOptionsSchema,
 } from '../src/validation'
@@ -66,6 +67,24 @@ describe('ChatQuerySchema', () => {
       expect(result.reasoningLevel).toBe(level)
     }
   )
+
+  test('responseFormat as plain JSON schema object is valid', () => {
+    const schema = { type: 'object', properties: { a: { type: 'string' } } }
+    const result = ChatQuerySchema.parse({ query: 'hello', responseFormat: schema })
+    expect(result.responseFormat).toEqual(schema)
+  })
+
+  test('responseFormat as Zod schema instance is valid and passed through', () => {
+    const schema = z.object({ a: z.string() })
+    const result = ChatQuerySchema.parse({ query: 'hello', responseFormat: schema })
+    expect(result.responseFormat).toBe(schema)
+  })
+
+  test('responseFormat as a non-object throws', () => {
+    expect(() =>
+      ChatQuerySchema.parse({ query: 'hello', responseFormat: 'not-a-schema' })
+    ).toThrow(ZodError)
+  })
 
   // --- Missing required fields ---
 
@@ -402,5 +421,26 @@ describe('FileUploadSchema', () => {
         peer: 'peer-1',
       })
     ).toThrow(ZodError)
+  })
+})
+
+describe('PeerAdditionToApiSchema joinedAt', () => {
+  test('sends joinedAt as joined_at, alone or with other settings', () => {
+    const joinedAt = '2020-01-01T00:00:00Z'
+    expect(
+      PeerAdditionToApiSchema.parse([
+        ['alice', { joinedAt }],
+        [{ id: 'bob' }, { observeMe: false, joinedAt }],
+        'carol',
+      ])
+    ).toEqual({
+      alice: { joined_at: joinedAt },
+      bob: { observe_me: false, joined_at: joinedAt },
+      carol: {},
+    })
+    // A lone [peer, config] tuple is one entry, not a list of two peers.
+    expect(PeerAdditionToApiSchema.parse(['alice', { joinedAt }])).toEqual({
+      alice: { joined_at: joinedAt },
+    })
   })
 })

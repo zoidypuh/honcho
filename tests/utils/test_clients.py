@@ -9,6 +9,7 @@ Tests cover:
 - Provider-specific features
 """
 
+import contextlib
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -27,7 +28,6 @@ from src.config import (
     ConfiguredModelSettings,
     ModelConfig,
     ResolvedFallbackConfig,
-    settings,
 )
 from src.exceptions import LLMError, ValidationException
 from src.llm import (
@@ -910,44 +910,6 @@ class TestMainLLMCallFunction:
 
             assert response.content == "No retry response"
 
-    async def test_track_name_updates_langfuse_span_name(self):
-        """track_name should rename the top-level Langfuse span."""
-
-        mock_llm_client = AsyncMock(spec=AsyncAnthropic)
-        mock_response = Mock()
-        mock_response.content = [TextBlock(text="Named response", type="text")]
-        mock_response.usage = Usage(input_tokens=5, output_tokens=5)
-        mock_response.stop_reason = "stop"
-        mock_llm_client.messages.create = AsyncMock(return_value=mock_response)
-
-        mock_langfuse_client = Mock()
-
-        with (
-            patch.dict(CLIENTS, {"anthropic": mock_llm_client}),
-            patch.object(settings, "LANGFUSE_PUBLIC_KEY", "test-public-key"),
-            patch("langfuse.get_client", return_value=mock_langfuse_client),
-        ):
-            response = await honcho_llm_call(
-                model_config=ConfiguredModelSettings(
-                    model="claude-4-sonnet",
-                    transport="anthropic",
-                ),
-                prompt="Hello",
-                max_tokens=100,
-                enable_retry=False,
-                track_name="Dialectic Agent",
-            )
-
-            assert response.content == "Named response"
-            mock_langfuse_client.update_current_span.assert_called_once_with(
-                name="Dialectic Agent",
-                metadata={
-                    "namespace": settings.NAMESPACE,
-                    "provider": "anthropic",
-                    "model": "claude-4-sonnet",
-                },
-            )
-
 
 class TestEdgeCases:
     """Tests for edge cases and boundary conditions"""
@@ -1178,8 +1140,6 @@ class TestModelConfigExtraParamsPropagation:
         mock_client = Mock(spec=genai.Client)
         mock_client.__class__ = genai.Client  # pyright: ignore[reportAttributeAccessIssue]
 
-        import contextlib
-
         captured_extra: dict[str, Any] = {}
 
         async def capture_extra(_self: Any, **kwargs: Any) -> Any:
@@ -1327,6 +1287,8 @@ class TestToolLoopValidation:
 
     @pytest.mark.parametrize("bad_value", [0, -1, 101, 1_000])
     async def test_invalid_max_tool_iterations_raises(self, bad_value: int) -> None:
+        """An out-of-range `max_tool_iterations` fails before any LLM call."""
+        from src.llm.errors import llm_retry_condition
         from src.llm.tool_loop import execute_tool_loop
 
         def _noop_plan() -> Any:  # pragma: no cover - never called
@@ -1359,4 +1321,7 @@ class TestToolLoopValidation:
                 max_input_tokens=None,
                 get_attempt_plan=_noop_plan,
                 before_retry_callback=_noop_retry_callback,
+                retry_condition=llm_retry_condition(
+                    can_fall_back=False, retry_attempts=3, model="test/model"
+                ),
             )
