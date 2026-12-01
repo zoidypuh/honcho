@@ -278,7 +278,7 @@ class MessageEmbedding(Base):
         BigInteger, Identity(), primary_key=True, autoincrement=True
     )
     content: Mapped[str] = mapped_column(TEXT)
-    embedding: MappedColumn[Any] = mapped_column(Vector(1536), nullable=True)
+    embedding: MappedColumn[Any] = mapped_column(Vector(2560), nullable=True)
     message_id: Mapped[str] = mapped_column(
         ForeignKey("messages.public_id", ondelete="CASCADE"), nullable=False, index=True
     )
@@ -310,14 +310,6 @@ class MessageEmbedding(Base):
         ForeignKeyConstraint(
             ["peer_name", "workspace_name"],
             ["peers.name", "peers.workspace_name"],
-        ),
-        # HNSW index on embedding column for efficient similarity search
-        Index(
-            "ix_message_embeddings_embedding_hnsw",
-            "embedding",
-            postgresql_using="hnsw",
-            postgresql_with={"m": 16, "ef_construction": 64},
-            postgresql_ops={"embedding": "vector_cosine_ops"},
         ),
         # Composite index for efficient reconciliation queries
         Index(
@@ -386,7 +378,7 @@ class Document(Base):
     times_derived: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("1")
     )
-    embedding: MappedColumn[Any] = mapped_column(Vector(1536), nullable=True)
+    embedding: MappedColumn[Any] = mapped_column(Vector(2560), nullable=True)
     source_ids: Mapped[list[str] | None] = mapped_column(
         JSONB, nullable=True, server_default=text("NULL")
     )
@@ -444,16 +436,6 @@ class Document(Base):
         ForeignKeyConstraint(
             ["session_name", "workspace_name"],
             ["sessions.name", "sessions.workspace_name"],
-        ),
-        # HNSW index on embedding column
-        Index(
-            "ix_documents_embedding_hnsw",
-            "embedding",
-            postgresql_using="hnsw",  # HNSW index type
-            postgresql_with={"m": 16, "ef_construction": 64},  # HNSW parameters
-            postgresql_ops={
-                "embedding": "vector_cosine_ops"
-            },  # Cosine distance operator
         ),
         # GIN index for efficient tree traversal (finding children by source IDs)
         Index(

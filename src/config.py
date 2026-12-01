@@ -1168,6 +1168,12 @@ class VectorStoreSettings(HonchoSettings):
 
     MIGRATED: bool = False
 
+    # Opt-in override for dimension migration (e.g. 1536 -> 2560 on pgvector).
+    # Normally Honcho requires 1536 while pgvector is active. Set this true only
+    # when running an explicit vector-dimension migration and the schema/pgvector
+    # columns + HNSW indexes have been rebuilt to match EMBEDDING.VECTOR_DIMENSIONS.
+    ALLOW_CUSTOM_DIMENSIONS: bool = False
+
     # Global namespace prefix for all vector namespaces
     # Namespaces follow the pattern: {NAMESPACE}.{type}.{hash}
     # where hash is a base64url-encoded SHA-256 of the workspace/peer names
@@ -1273,10 +1279,12 @@ class AppSettings(HonchoSettings):
         if self.EMBEDDING.VECTOR_DIMENSIONS != 1536 and (
             self.VECTOR_STORE.TYPE == "pgvector" or not self.VECTOR_STORE.MIGRATED
         ):
-            raise ValueError(
-                "EMBEDDING.VECTOR_DIMENSIONS must remain 1536 while pgvector is "
-                + "active or vector-store migration is incomplete"
-            )
+            if not self.VECTOR_STORE.ALLOW_CUSTOM_DIMENSIONS:
+                raise ValueError(
+                    "EMBEDDING.VECTOR_DIMENSIONS must remain 1536 while pgvector is "
+                    + "active or vector-store migration is incomplete (set "
+                    + "VECTOR_STORE_ALLOW_CUSTOM_DIMENSIONS=true to override)"
+                )
 
         return self
 
